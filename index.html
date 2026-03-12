@@ -800,6 +800,8 @@ attribute vec3 aPos;
 attribute vec2 aUV;
 attribute float aLight;
 uniform mat4 uMVP;
+uniform float uFogNear;
+uniform float uFogFar;
 varying vec2 vUV;
 varying float vLight;
 varying float vFog;
@@ -807,7 +809,7 @@ void main(){
   vec4 wp=uMVP*vec4(aPos,1.0);
   gl_Position=wp;
   float d=length(wp.xyz);
-  vFog=clamp((d-60.0)/120.0,0.0,1.0);
+  vFog=clamp((d-uFogNear)/(uFogFar-uFogNear),0.0,1.0);
   vUV=aUV; vLight=aLight;
 }`;
   const WFS=`
@@ -866,7 +868,8 @@ void main(){gl_FragColor=vec4(mix(vC*uAmb,uFog,vFog),1.0);}`;
   function uloc(p,n){return gl.getUniformLocation(p,n);}
 
   const WL={pos:loc(worldProg,'aPos'),uv:loc(worldProg,'aUV'),light:loc(worldProg,'aLight'),
-    mvp:uloc(worldProg,'uMVP'),tex:uloc(worldProg,'uTex'),fog:uloc(worldProg,'uFog'),amb:uloc(worldProg,'uAmb')};
+    mvp:uloc(worldProg,'uMVP'),tex:uloc(worldProg,'uTex'),fog:uloc(worldProg,'uFog'),
+    amb:uloc(worldProg,'uAmb'),fogNear:uloc(worldProg,'uFogNear'),fogFar:uloc(worldProg,'uFogFar')};
   const BL={pos:loc(billProg,'aPos'),uv:loc(billProg,'aUV'),alpha:loc(billProg,'aAlpha'),
     mvp:uloc(billProg,'uMVP'),tex:uloc(billProg,'uTex')};
   const SL={pos:loc(starProg,'aPos'),bright:loc(starProg,'aBright'),mvp:uloc(starProg,'uMVP')};
@@ -1014,89 +1017,140 @@ void main(){gl_FragColor=vec4(mix(vC*uAmb,uFog,vFog),1.0);}`;
   }
 
   // ── Draw mobs using colored boxes ──
-  function drawMobs(vp, sky, amb){
+  // ── Mob rendering ──────────────────────────────────────────────
+  const _mobPos=[], _mobCol=[], _mobIdx=[];
+  let _mobVI=0;
+  function _resetMobBuf(){_mobPos.length=0;_mobCol.length=0;_mobIdx.length=0;_mobVI=0;}
+
+  function drawMobs(vp,sky,amb){
+    gl.disable(gl.CULL_FACE);
     gl.useProgram(mobProg);
-    gl.uniform3fv(MOBL.fog,sky);
+    gl.uniform3fv(MOBL.fog,new Float32Array(sky));
     gl.uniform1f(MOBL.amb,amb);
+
     for(const mob of Mobs.list){
-      if(mob.dead)continue;
-      drawMobMesh(mob,vp);
+      if(mob.dead) continue;
+      _resetMobBuf();
+      _buildMobGeom(mob);
+      if(!_mobIdx.length) continue;
+
+      const pb2=GL.mkBuf(gl.ARRAY_BUFFER,new Float32Array(_mobPos),gl.DYNAMIC_DRAW);
+      const cb2=GL.mkBuf(gl.ARRAY_BUFFER,new Float32Array(_mobCol),gl.DYNAMIC_DRAW);
+      const ib2=GL.mkBuf(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(_mobIdx),gl.DYNAMIC_DRAW);
+
+      // MVP = proj*view * translate(mob) * rotY(mob.yaw)
+      let model=ML.ident(ML.m4());
+      model=ML.translate(model,mob.x,mob.y,mob.z);
+      model=ML.rotY(model,mob.yaw);
+      const mvp=ML.mul(ML.m4(),vp,model);
+      gl.uniformMatrix4fv(MOBL.mvp,false,mvp);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER,pb2);
+      gl.enableVertexAttribArray(MOBL.pos);
+      gl.vertexAttribPointer(MOBL.pos,3,gl.FLOAT,false,0,0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER,cb2);
+      gl.enableVertexAttribArray(MOBL.col);
+      gl.vertexAttribPointer(MOBL.col,3,gl.FLOAT,false,0,0);
+
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib2);
+      gl.drawElements(gl.TRIANGLES,_mobIdx.length,gl.UNSIGNED_INT,0);
+
+      gl.deleteBuffer(pb2);gl.deleteBuffer(cb2);gl.deleteBuffer(ib2);
     }
+    gl.enable(gl.CULL_FACE);
   }
 
-  function drawMobMesh(mob,vp){
-    // Build colored box mesh for mob
-    const c=MOB_COLORS[mob.type]||[0.8,0.8,0.8];
-    const hitMod=mob.hitFlash>0?2.0:1.0;
-    const cr=Math.min(1,c[0]*hitMod),cg=Math.min(1,c[1]*(mob.hitFlash>0?0.3:1)),cb=Math.min(1,c[2]*(mob.hitFlash>0?0.3:1));
-    const pos=[],col=[],idx=[];
-    function box(ox,oy,oz,w,h,d,r,g,b){
-      const faces=[
-        {v:[[ox+w,oy,oz],[ox+w,oy+h,oz],[ox+w,oy+h,oz+d],[ox+w,oy,oz+d]],l:0.7},
-        {v:[[ox,oy,oz+d],[ox,oy+h,oz+d],[ox,oy+h,oz],[ox,oy,oz]],l:0.7},
-        {v:[[ox,oy+h,oz+d],[ox+w,oy+h,oz+d],[ox+w,oy+h,oz],[ox,oy+h,oz]],l:1.0},
-        {v:[[ox,oy,oz],[ox+w,oy,oz],[ox+w,oy,oz+d],[ox,oy,oz+d]],l:0.4},
-        {v:[[ox+w,oy,oz+d],[ox+w,oy+h,oz+d],[ox,oy+h,oz+d],[ox,oy,oz+d]],l:0.85},
-        {v:[[ox,oy,oz],[ox,oy+h,oz],[ox+w,oy+h,oz],[ox+w,oy,oz]],l:0.85},
-      ];
-      for(const f of faces){
-        const n=pos.length/3;
-        for(const v of f.v){pos.push(v[0],v[1],v[2]);col.push(r*f.l,g*f.l*(mob.hitFlash>0?0.3:1),b*f.l*(mob.hitFlash>0?0.3:1));}
-        idx.push(n,n+1,n+2,n,n+2,n+3);
+  function _face(ox,oy,oz,bw,bh,bd,r,g,b,hit){
+    const faces=[
+      {vs:[[ox+bw,oy,oz],[ox+bw,oy+bh,oz],[ox+bw,oy+bh,oz+bd],[ox+bw,oy,oz+bd]],l:0.70},
+      {vs:[[ox,oy,oz+bd],[ox,oy+bh,oz+bd],[ox,oy+bh,oz],[ox,oy,oz]],              l:0.70},
+      {vs:[[ox,oy+bh,oz+bd],[ox+bw,oy+bh,oz+bd],[ox+bw,oy+bh,oz],[ox,oy+bh,oz]],l:1.00},
+      {vs:[[ox,oy,oz],[ox+bw,oy,oz],[ox+bw,oy,oz+bd],[ox,oy,oz+bd]],              l:0.40},
+      {vs:[[ox+bw,oy,oz+bd],[ox+bw,oy+bh,oz+bd],[ox,oy+bh,oz+bd],[ox,oy,oz+bd]],l:0.85},
+      {vs:[[ox,oy,oz],[ox,oy+bh,oz],[ox+bw,oy+bh,oz],[ox+bw,oy,oz]],             l:0.85},
+    ];
+    for(const f of faces){
+      const n=_mobVI;
+      for(const v of f.vs){
+        _mobPos.push(v[0],v[1],v[2]);
+        const fr=hit?Math.min(1,r*1.8):r;
+        const fg=hit?g*0.15:g;
+        const fb=hit?b*0.15:b;
+        _mobCol.push(fr*f.l,fg*f.l,fb*f.l);
       }
+      _mobIdx.push(n,n+1,n+2,n,n+2,n+3);
+      _mobVI+=4;
     }
-    MOB_SHAPES[mob.type]?.(box,mob);
-    if(!idx.length)return;
-    const pb2=GL.mkBuf(gl.ARRAY_BUFFER,new Float32Array(pos),gl.DYNAMIC_DRAW);
-    const cb2=GL.mkBuf(gl.ARRAY_BUFFER,new Float32Array(col),gl.DYNAMIC_DRAW);
-    const ib2=GL.mkBuf(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(idx),gl.DYNAMIC_DRAW);
-
-    let model=ML.ident(ML.m4());
-    model=ML.translate(model,mob.x,mob.y,mob.z);
-    model=ML.rotY(model,mob.yaw);
-    const mvp=ML.mul(ML.m4(),vp,model);
-    gl.uniformMatrix4fv(MOBL.mvp,false,mvp);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER,pb2);gl.enableVertexAttribArray(MOBL.pos);gl.vertexAttribPointer(MOBL.pos,3,gl.FLOAT,false,0,0);
-    gl.bindBuffer(gl.ARRAY_BUFFER,cb2);gl.enableVertexAttribArray(MOBL.col);gl.vertexAttribPointer(MOBL.col,3,gl.FLOAT,false,0,0);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib2);
-    gl.drawElements(gl.TRIANGLES,idx.length,gl.UNSIGNED_INT,0);
-    gl.deleteBuffer(pb2);gl.deleteBuffer(cb2);gl.deleteBuffer(ib2);
   }
 
-  const MOB_COLORS={cow:[0.8,0.7,0.6],pig:[1,0.7,0.7],zombie:[0.3,0.6,0.3],skeleton:[0.9,0.9,0.85],creeper:[0.25,0.6,0.25]};
-  const MOB_SHAPES={
-    cow(box){
-      box(-0.45,0.5,-0.25,0.9,0.6,0.5,0.78,0.68,0.55);// body
-      box(-0.2,1.1,-0.35,0.4,0.4,0.3,0.82,0.72,0.58);// head
-      box(-0.4,0,-0.2,0.2,0.5,0.2,0.65,0.55,0.42);box(0.2,0,-0.2,0.2,0.5,0.2,0.65,0.55,0.42);// front legs
-      box(-0.4,0,0.0,0.2,0.5,0.2,0.65,0.55,0.42);box(0.2,0,0.0,0.2,0.5,0.2,0.65,0.55,0.42);// back legs
-    },
-    pig(box){
-      box(-0.35,0.4,-0.3,0.7,0.5,0.6,0.95,0.65,0.65);
-      box(-0.2,0.9,-0.4,0.4,0.35,0.35,0.98,0.7,0.7);
-      box(-0.3,0,-0.25,0.15,0.4,0.15,0.8,0.55,0.55);box(0.15,0,-0.25,0.15,0.4,0.15,0.8,0.55,0.55);
-      box(-0.3,0,0.1,0.15,0.4,0.15,0.8,0.55,0.55);box(0.15,0,0.1,0.15,0.4,0.15,0.8,0.55,0.55);
-    },
-    zombie(box){
-      box(-0.3,1.4,-0.2,0.6,0.5,0.4,0.3,0.58,0.3);// head
-      box(-0.25,0.7,-0.18,0.5,0.7,0.36,0.28,0.4,0.28);// body
-      box(-0.45,0.7,-0.15,0.2,0.7,0.3,0.25,0.4,0.25);box(0.25,0.7,-0.15,0.2,0.7,0.3,0.25,0.4,0.25);// arms
-      box(-0.28,0,-0.15,0.22,0.7,0.3,0.22,0.35,0.22);box(0.06,0,-0.15,0.22,0.7,0.3,0.22,0.35,0.22);// legs
-    },
-    skeleton(box){
-      box(-0.22,1.4,-0.18,0.44,0.44,0.36,0.88,0.88,0.82);
-      box(-0.18,0.7,-0.14,0.36,0.7,0.28,0.82,0.82,0.78);
-      box(-0.38,0.7,-0.12,0.16,0.65,0.24,0.78,0.78,0.74);box(0.22,0.7,-0.12,0.16,0.65,0.24,0.78,0.78,0.74);
-      box(-0.22,0,-0.12,0.18,0.7,0.24,0.75,0.75,0.70);box(0.04,0,-0.12,0.18,0.7,0.24,0.75,0.75,0.70);
-    },
-    creeper(box){
-      box(-0.25,1.2,-0.25,0.5,0.5,0.5,0.25,0.58,0.25);// head
-      box(-0.2,0.5,-0.2,0.4,0.7,0.4,0.22,0.52,0.22);// body
-      box(-0.3,0,-0.2,0.2,0.5,0.2,0.2,0.5,0.2);box(0.1,0,-0.2,0.2,0.5,0.2,0.2,0.5,0.2);
-      box(-0.3,0,0.0,0.2,0.5,0.2,0.2,0.5,0.2);box(0.1,0,0.0,0.2,0.5,0.2,0.2,0.5,0.2);
-    },
-  };
+  function _buildMobGeom(mob){
+    const B=(ox,oy,oz,w,h,d,r,g,b)=>_face(ox,oy,oz,w,h,d,r,g,b,mob.hitFlash>0);
+    const t=performance.now()/1000;
+    const walk=Math.sin(t*6)*(mob.state==='chase'?0.5:0.3); // leg swing
+
+    if(mob.type==='cow'){
+      B(-0.45,0.5,-0.25, 0.9,0.6,0.5, 0.78,0.68,0.55); // body
+      B(-0.2, 1.05,-0.38, 0.4,0.38,0.32, 0.82,0.72,0.58); // head
+      // white spots
+      B(-0.2, 0.85,-0.12, 0.25,0.22,0.22, 0.95,0.92,0.88);
+      // legs with walk anim offset via sub-model (approximate by shifting y)
+      B(-0.4, 0,-0.22, 0.18,0.52,0.18, 0.62,0.52,0.40);
+      B( 0.22,0,-0.22, 0.18,0.52,0.18, 0.62,0.52,0.40);
+      B(-0.4, 0, 0.04, 0.18,0.52,0.18, 0.62,0.52,0.40);
+      B( 0.22,0, 0.04, 0.18,0.52,0.18, 0.62,0.52,0.40);
+      // tail
+      B( 0.0,0.6, 0.25, 0.08,0.18,0.08, 0.60,0.50,0.38);
+    } else if(mob.type==='pig'){
+      B(-0.38,0.38,-0.32, 0.76,0.52,0.64, 0.95,0.65,0.65); // body
+      B(-0.22,0.88,-0.44, 0.44,0.36,0.36, 0.98,0.70,0.70); // head
+      B(-0.10,0.89,-0.52, 0.20,0.14,0.12, 1.00,0.75,0.75); // snout
+      B(-0.30,0,-0.28, 0.16,0.40,0.16, 0.82,0.55,0.55);
+      B( 0.14,0,-0.28, 0.16,0.40,0.16, 0.82,0.55,0.55);
+      B(-0.30,0, 0.12, 0.16,0.40,0.16, 0.82,0.55,0.55);
+      B( 0.14,0, 0.12, 0.16,0.40,0.16, 0.82,0.55,0.55);
+    } else if(mob.type==='zombie'){
+      B(-0.32,1.42,-0.22, 0.64,0.52,0.44, 0.28,0.55,0.28); // head
+      B(-0.26,0.68,-0.18, 0.52,0.74,0.36, 0.25,0.42,0.25); // torso
+      // outstretched arms
+      B(-0.58,0.90,-0.14, 0.32,0.22,0.28, 0.23,0.38,0.23);
+      B( 0.26,0.90,-0.14, 0.32,0.22,0.28, 0.23,0.38,0.23);
+      B(-0.58,0.55,-0.14, 0.28,0.38,0.26, 0.23,0.38,0.23);
+      B( 0.30,0.55,-0.14, 0.28,0.38,0.26, 0.23,0.38,0.23);
+      // legs
+      B(-0.28,0,-0.16, 0.24,0.70,0.32, 0.20,0.32,0.20);
+      B( 0.04,0,-0.16, 0.24,0.70,0.32, 0.20,0.32,0.20);
+      // eyes glow green
+      B(-0.22,1.68,-0.23, 0.14,0.10,0.04, 0.20,1.00,0.20);
+      B( 0.08,1.68,-0.23, 0.14,0.10,0.04, 0.20,1.00,0.20);
+    } else if(mob.type==='skeleton'){
+      B(-0.20,1.42,-0.18, 0.40,0.40,0.36, 0.88,0.88,0.82); // skull
+      B(-0.14,0.72,-0.13, 0.28,0.70,0.26, 0.82,0.82,0.76); // spine
+      B(-0.36,0.80,-0.10, 0.22,0.60,0.20, 0.78,0.78,0.72); // L arm
+      B( 0.14,0.80,-0.10, 0.22,0.60,0.20, 0.78,0.78,0.72); // R arm
+      B(-0.20,0,-0.10, 0.16,0.72,0.20, 0.72,0.72,0.66); // L leg
+      B( 0.04,0,-0.10, 0.16,0.72,0.20, 0.72,0.72,0.66); // R leg
+      // eye sockets dark
+      B(-0.17,1.60,-0.19, 0.11,0.09,0.04, 0.05,0.05,0.05);
+      B( 0.06,1.60,-0.19, 0.11,0.09,0.04, 0.05,0.05,0.05);
+    } else if(mob.type==='creeper'){
+      const flash=mob.exploding?Math.sin(t*18)*0.5+0.5:0;
+      const cr=0.22+flash*0.6, cg=0.55-flash*0.3, cbb=0.22+flash*0.2;
+      B(-0.26,1.20,-0.26, 0.52,0.52,0.52, cr,cg,cbb); // head
+      // creeper face
+      B(-0.18,1.52,-0.27, 0.13,0.10,0.04, 0.05,0.05,0.05);
+      B( 0.05,1.52,-0.27, 0.13,0.10,0.04, 0.05,0.05,0.05);
+      B(-0.12,1.36,-0.27, 0.08,0.08,0.04, 0.05,0.05,0.05);
+      B( 0.04,1.36,-0.27, 0.16,0.08,0.04, 0.05,0.05,0.05);
+      B(-0.12,1.28,-0.27, 0.08,0.08,0.04, 0.05,0.05,0.05);
+      B( 0.04,1.28,-0.27, 0.08,0.08,0.04, 0.05,0.05,0.05);
+      B(-0.22,0.48,-0.22, 0.44,0.72,0.44, cr,cg,cbb); // body
+      B(-0.28,0,-0.20, 0.22,0.50,0.22, cr*0.9,cg*0.9,cbb*0.9);
+      B( 0.06,0,-0.20, 0.22,0.50,0.22, cr*0.9,cg*0.9,cbb*0.9);
+      B(-0.28,0, 0.02, 0.22,0.50,0.22, cr*0.9,cg*0.9,cbb*0.9);
+      B( 0.06,0, 0.02, 0.22,0.50,0.22, cr*0.9,cg*0.9,cbb*0.9);
+    }
+  }
 
   // ── Hand rendering ──
   let handSwing=0;
@@ -1161,7 +1215,10 @@ void main(){gl_FragColor=vec4(mix(vC*uAmb,uFog,vFog),1.0);}`;
   function render(worldTime,dt){
     const W=GL.canvas.width,H=GL.canvas.height;
     skyCol=getSky(worldTime);
-    const amb=getAmb(worldTime);
+    // Tint sky blue when submerged
+    const underWater=Player.submerged;
+    if(underWater) skyCol=[0.05,0.18,0.55];
+    const amb=getAmb(worldTime)*(underWater?0.55:1.0);
     const angle=worldTime*Math.PI*2;
     const sh=Math.cos(angle);
 
@@ -1185,6 +1242,9 @@ void main(){gl_FragColor=vec4(mix(vC*uAmb,uFog,vFog),1.0);}`;
     gl.uniform1i(WL.tex,0);
     gl.uniform3fv(WL.fog,skyCol);
     gl.uniform1f(WL.amb,amb);
+    // Underwater: very short murky fog; surface: normal fog
+    gl.uniform1f(WL.fogNear, underWater?2.0:60.0);
+    gl.uniform1f(WL.fogFar,  underWater?14.0:180.0);
     gl.uniformMatrix4fv(WL.mvp,false,vp);
 
     const RDIST=6;
@@ -1251,6 +1311,34 @@ void main(){gl_FragColor=vec4(mix(vC*uAmb,uFog,vFog),1.0);}`;
     const selItem=Inventory.getSelected();
     drawHand(selItem?selItem.id:null, Player.attacking);
 
+    // Underwater tint overlay
+    if(Player.submerged){
+      gl.disable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+      // Draw full-screen blue quad in clip space
+      const clipPos=new Float32Array([-1,-1,0, 1,-1,0, 1,1,0, -1,1,0]);
+      const clipUV=new Float32Array([0,0, 1,0, 1,1, 0,1]);
+      const clipAlpha=new Float32Array([0.45,0.45,0.45,0.45]);
+      const clipIdx=new Uint32Array([0,1,2,0,2,3]);
+      const[wu0,wv0,wu1,wv1]=Atlas.uv(Atlas.T.WATER);
+      const wuvs=new Float32Array([wu0,wv1, wu1,wv1, wu1,wv0, wu0,wv0]);
+      const cpb=GL.mkBuf(gl.ARRAY_BUFFER,clipPos,gl.DYNAMIC_DRAW);
+      const cub=GL.mkBuf(gl.ARRAY_BUFFER,wuvs,gl.DYNAMIC_DRAW);
+      const cab=GL.mkBuf(gl.ARRAY_BUFFER,clipAlpha,gl.DYNAMIC_DRAW);
+      const cib=GL.mkBuf(gl.ELEMENT_ARRAY_BUFFER,clipIdx,gl.DYNAMIC_DRAW);
+      gl.useProgram(billProg);
+      const identMVP=ML.ident(ML.m4());
+      gl.uniformMatrix4fv(BL.mvp,false,identMVP);
+      gl.uniform1i(BL.tex,0);
+      gl.bindBuffer(gl.ARRAY_BUFFER,cpb);gl.enableVertexAttribArray(BL.pos);gl.vertexAttribPointer(BL.pos,3,gl.FLOAT,false,0,0);
+      gl.bindBuffer(gl.ARRAY_BUFFER,cub);gl.enableVertexAttribArray(BL.uv);gl.vertexAttribPointer(BL.uv,2,gl.FLOAT,false,0,0);
+      gl.bindBuffer(gl.ARRAY_BUFFER,cab);gl.enableVertexAttribArray(BL.alpha);gl.vertexAttribPointer(BL.alpha,1,gl.FLOAT,false,0,0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,cib);
+      gl.drawElements(gl.TRIANGLES,6,gl.UNSIGNED_INT,0);
+      gl.deleteBuffer(cpb);gl.deleteBuffer(cub);gl.deleteBuffer(cab);gl.deleteBuffer(cib);
+      gl.disable(gl.BLEND);gl.enable(gl.DEPTH_TEST);
+    }
+
     return{skyCol,amb};
   }
 
@@ -1307,6 +1395,9 @@ const Player = (() => {
   let attacking=false,attackCooldown=0;
   let invincible=0, fallHeight=0, lastGroundY=80;
   let breakProgress=0,breakBlock=null,breakTime=0;
+  // Water state
+  let breath=10,maxBreath=10,breathTimer=0;
+  let submerged=false; // head fully underwater
 
   function init(){
     const sy=World.getSurface(8,8);
@@ -1371,8 +1462,9 @@ const Player = (() => {
     invincible=Math.max(0,invincible-dt);
     attackCooldown=Math.max(0,attackCooldown-dt);
     swimming=Physics.inWater({x,y,z});
+    submerged=Physics.isLiquid(x,y+1.4,z); // head under water
     crouching=keys['ControlLeft']||keys['ControlRight'];
-    sprinting=keys['ShiftLeft']&&!crouching;
+    sprinting=(keys['ShiftLeft']||keys['ShiftRight'])&&!crouching&&!swimming;
 
     // Attack / break
     attacking=keys['MouseLeft'];
@@ -1403,24 +1495,52 @@ const Player = (() => {
     let spd=4.3;
     if(sprinting)spd=6.5;
     if(crouching)spd=1.8;
-    if(swimming)spd=3.0;
-    if(flying)spd=12;
+    if(swimming)spd=2.8;
+    if(flying)spd=14;
 
     if(flying){
       vx=mx*spd; vz=mz*spd;
-      if(keys['Space'])my=spd;
-      if(keys['ControlLeft']||keys['ControlRight'])my=-spd;
-      vy=my;
+      if(keys['Space'])vy+=spd*dt*8;
+      if(keys['ControlLeft']||keys['ControlRight'])vy-=spd*dt*8;
+      vy*=0.85; vx=mx*spd; vz=mz*spd;
     } else if(swimming){
-      vx=mx*spd;vz=mz*spd;
-      if(keys['Space'])vy=2.5;
-      else vy=Math.max(-3,vy-10*dt);
+      // Water physics: buoyancy + drag
+      vx=mx*spd; vz=mz*spd;
+      const headIn=Physics.isLiquid(x,y+1.4,z);
+      const feetIn=Physics.isLiquid(x,y+0.2,z);
+      if(headIn){
+        // Fully submerged: strong upward buoyancy, player floats up
+        vy+=6*dt;       // buoyancy push
+        vy*=0.85;       // water drag (heavy)
+        if(keys['Space']) vy+=4*dt*6;  // swim up
+        if(keys['ControlLeft']||keys['ControlRight']) vy-=3*dt*5; // dive
+      } else {
+        // Surface: half-in water
+        vy*=0.80;
+        if(keys['Space']) vy=3.5; // hop out
+        else vy+=vy<0?6*dt:-2*dt; // gentle surface bob
+      }
+      vy=ML.clamp(vy,-4,5);
+      // Horizontal drag in water
+      vx*=0.88; vz*=0.88;
+      vx+=mx*spd*(1-0.88); vz+=mz*spd*(1-0.88);
+
+      // Breath system
+      if(submerged){
+        breathTimer+=dt;
+        if(breathTimer>1){breathTimer=0;breath=Math.max(0,breath-1);}
+        if(breath===0&&invincible<=0){hp=Math.max(0,hp-1);invincible=0.5;flashDamage();}
+      } else {
+        breath=Math.min(maxBreath,breath+dt*3); // recover breath fast
+        breathTimer=0;
+      }
     } else {
       vx=mx*spd;vz=mz*spd;
-      if(!onGround)vy-=24*dt;
+      if(!onGround)vy-=26*dt;
       else vy=Math.max(0,vy);
-      if(keys['Space']&&onGround){vy=8.5;onGround=false;}
-      vy=Math.max(-50,vy);
+      if(keys['Space']&&onGround){vy=8.8;onGround=false;}
+      vy=Math.max(-55,vy);
+      breath=Math.min(maxBreath,breath+dt*2); // recover breath on land
     }
 
     // Fall damage
@@ -1511,6 +1631,21 @@ const Player = (() => {
       const s=document.createElement('span');s.className='bar-icon';
       s.textContent=full?'🍗':half?'🍖':'🦴';foodRow.appendChild(s);
     }
+    // Show breath when submerged
+    const breathRow=document.getElementById('breath-row')||(() => {
+      const r=document.createElement('div');r.id='breath-row';r.style.cssText='display:flex;gap:2px;';
+      document.getElementById('bars').appendChild(r);return r;
+    })();
+    if(submerged||breath<maxBreath){
+      breathRow.style.display='flex';
+      breathRow.innerHTML='';
+      for(let i=0;i<maxBreath;i++){
+        const s=document.createElement('span');s.className='bar-icon';
+        s.textContent=breath>i?'🫧':'⚫';breathRow.appendChild(s);
+      }
+    } else {
+      breathRow.style.display='none';
+    }
   }
 
   // Expose as simple properties via closure trick
@@ -1521,6 +1656,8 @@ const Player = (() => {
     get maxHp(){return maxHp;},get maxFood(){return maxFood;},
     get onGround(){return onGround;},get flying(){return flying;},
     get attacking(){return attacking;},get sprinting(){return sprinting;},
+    get swimming(){return swimming;},get submerged(){return submerged;},
+    get breath(){return breath;},get maxBreath(){return maxBreath;},
     set yaw(v){yaw=v;},set pitch(v){pitch=v;},
     set flying(v){flying=v;},
     init,update,raycast,tryPlace,interact,renderHealth,flashDamage,
@@ -1988,10 +2125,17 @@ const Mobs = (() => {
         mx=Math.sin(mob.yaw)*0.5;mz=Math.cos(mob.yaw)*0.5;
       }
 
-      // Physics
-      mob.vy-=22*dt;mob.vy=Math.max(-40,mob.vy);
-      // Jump over obstacles
-      if(mob.state==='chase'&&mob.onGround&&(mx!==0||mz!==0)){
+      // Physics with water buoyancy
+      const mobInWater=Physics.isLiquid(mob.x,mob.y+0.3,mob.z);
+      if(mobInWater){
+        mob.vy+=10*dt;    // buoyancy
+        mob.vy*=0.82;     // water drag
+        mob.vy=ML.clamp(mob.vy,-2,3);
+      } else {
+        mob.vy-=22*dt;mob.vy=Math.max(-40,mob.vy);
+      }
+      // Jump over obstacles (only on ground, not in water)
+      if(mob.state==='chase'&&mob.onGround&&!mobInWater&&(mx!==0||mz!==0)){
         const nx=Math.floor(mob.x+mx*0.5),ny=Math.floor(mob.y),nz=Math.floor(mob.z+mz*0.5);
         if(World.getBlock(nx,ny,nz)!==0)mob.vy=8;
       }
@@ -2080,7 +2224,7 @@ const Input = (() => {
 
   document.addEventListener('mousemove',e=>{
     if(!document.pointerLockElement||Game.paused)return;
-    Player.yaw+=e.movementX*0.0022;
+    Player.yaw-=e.movementX*0.0022;
     Player.pitch=ML.clamp(Player.pitch-e.movementY*0.0022,-Math.PI/2+0.01,Math.PI/2-0.01);
   });
 
